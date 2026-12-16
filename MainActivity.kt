@@ -76,16 +76,19 @@ object Cfg {
     const val BAND = "band"
     const val STRIPE = "stripe"
     const val OSD = "osd"
+    const val HL = "hl"
+    const val SHARP = "sharp"
+    const val FOCUS = "focus"
 
     val DEFAULTS: Map<String, Int> = mapOf(
         PHOTO_Q to 40, JPEG to 0, PREV_RES to 44, FPS to 30, SHOW_FPS to 0,
         GRADE to 100, CHROMA to 100, LUMA to 100, RING to 100, NOISE to 100, SCAN to 100,
-        WOBBLE to 100, BURST to 100, DROP to 100, BAND to 1, STRIPE to 1, OSD to 1
+        WOBBLE to 100, BURST to 100, DROP to 100, BAND to 1, STRIPE to 1, OSD to 1, HL to 40, SHARP to 50, FOCUS to 0
     )
 
     /** Settings that belong to a "look" preset. Photo size, preview size and FPS are never touched by presets. */
     val LOOK_KEYS: List<String> = listOf(
-        JPEG, GRADE, CHROMA, LUMA, RING, NOISE, SCAN, WOBBLE, BURST, DROP, BAND, STRIPE, OSD
+        JPEG, GRADE, CHROMA, LUMA, RING, NOISE, SCAN, WOBBLE, BURST, DROP, BAND, STRIPE, OSD, HL, SHARP
     )
 
     val GLITCH_OFF: Map<String, Int> = mapOf(WOBBLE to 0, BURST to 0, DROP to 0, BAND to 0, STRIPE to 0)
@@ -93,6 +96,11 @@ object Cfg {
     val SOFT: Map<String, Int> = mapOf(
         GRADE to 80, LUMA to 130, RING to 40, NOISE to 50, SCAN to 70,
         WOBBLE to 40, BURST to 30, DROP to 40
+    )
+
+    val REAL: Map<String, Int> = mapOf(
+        GRADE to 90, CHROMA to 70, RING to 60, NOISE to 70, SCAN to 100,
+        WOBBLE to 60, BURST to 50, DROP to 60, HL to 60, SHARP to 60
     )
 
     val HARD: Map<String, Int> = mapOf(
@@ -257,7 +265,9 @@ class MainActivity : ComponentActivity() {
             drop = get(Cfg.DROP) / 100f,
             band = get(Cfg.BAND) == 1,
             stripe = get(Cfg.STRIPE) == 1,
-            osd = get(Cfg.OSD) == 1
+            osd = get(Cfg.OSD) == 1,
+            hl = get(Cfg.HL) / 100f,
+            sharp = get(Cfg.SHARP) / 100f
         )
         previewW = Cfg.previewWidth(get(Cfg.PREV_RES))
         maxFps = get(Cfg.FPS)
@@ -317,6 +327,9 @@ class MainActivity : ComponentActivity() {
         header("Готовые варианты")
         buttonRow(
             "Эталон" to { applyPreset(emptyMap()) },
+            "Реалистичная кассета" to { applyPreset(Cfg.REAL) }
+        )
+        buttonRow(
             "Без глитчей" to { applyPreset(Cfg.GLITCH_OFF) },
             "Мягкий" to { applyPreset(Cfg.SOFT) },
             "Жёсткий" to { applyPreset(Cfg.HARD) }
@@ -335,6 +348,10 @@ class MainActivity : ComponentActivity() {
         hint("Это потолок. Реальный FPS зависит от телефона и разрешения превью. Выше 30 работает только если камера это поддерживает. Включи показ FPS, чтобы видеть цифру.")
         toggle(Cfg.SHOW_FPS, "Показывать FPS на экране")
 
+        header("Фокус")
+        slider(Cfg.FOCUS, "Фокус", 0, 100, { v -> focusLabel(v) }, onDone = { startCamera() })
+        hint("Авто: телефон сам наводит резкость и размывает фон. Если подвинуть вправо, фокус фиксируется на выбранной дальности, и всё дальше неё остаётся резким, как у камкордера. Близкие предметы при этом будут мягкими. Работает не на всех телефонах.")
+
         header("Картинка")
         slider(Cfg.GRADE, "Цвет и контраст", 0, 200)
         slider(Cfg.CHROMA, "Смаз цвета", 0, 200)
@@ -342,6 +359,8 @@ class MainActivity : ComponentActivity() {
         slider(Cfg.RING, "Перерезкость и ореолы", 0, 200)
         slider(Cfg.NOISE, "Зерно", 0, 200)
         slider(Cfg.SCAN, "Строки", 0, 200)
+        slider(Cfg.HL, "Защита светов от пересвета", 0, 100)
+        slider(Cfg.SHARP, "Подтяжка резкости (против размытого фона)", 0, 100)
 
         header("Глитчи и помехи")
         slider(Cfg.WOBBLE, "Дрожание строк", 0, 200)
@@ -460,6 +479,45 @@ class MainActivity : ComponentActivity() {
 
     // ---------- camera ----------
 
+    private fun focusDiopters(v: Int): Float = 5f * (100 - v) / 99f
+
+    private fun focusLabel(v: Int): String {
+        if (v == 0) return "Авто"
+        val d = focusDiopters(v)
+        return if (d < 0.1f) "Бесконечность" else String.format(Locale.US, "%.1f м", 1f / d)
+    }
+
+    /** Focus distance in diopters for manual focus, or null for auto focus or if the lens cannot do it. */
+    private fun manualFocus(): Float? {
+        val v = get(Cfg.FOCUS)
+        if (v == 0) return null
+        try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val wantFacing = if (useBack) CameraCharacteristics.LENS_FACING_BACK else CameraCharacteristics.LENS_FACING_FRONT
+            for (id in cm.cameraIdList) {
+                val ch = cm.getCameraCharacteristics(id)
+                if (ch.get(CameraCharacteristics.LENS_FACING) != wantFacing) continue
+                val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: return null
+                if (minFocus <= 0f) return null
+                return min(focusDiopters(v), minFocus)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "focus lookup failed", e)
+        }
+        return null
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun <T> applyInterop(ext: Camera2Interop.Extender<T>, fpsRange: Range<Int>?, focus: Float?) {
+        if (fpsRange != null) {
+            ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        }
+        if (focus != null) {
+            ext.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            ext.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+        }
+    }
+
     @OptIn(ExperimentalCamera2Interop::class)
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
@@ -477,16 +535,13 @@ class MainActivity : ComponentActivity() {
                 )
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            if (maxFps > 30) {
-                val range = pickFpsRange(maxFps)
-                if (range != null) {
-                    Camera2Interop.Extender(ab).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
-                }
-            }
+            val focus = manualFocus()
+            val range = if (maxFps > 30) pickFpsRange(maxFps) else null
+            applyInterop(Camera2Interop.Extender(ab), range, focus)
             val analysis = ab.build()
             analysis.setAnalyzer(analysisExecutor) { image -> analyze(image) }
 
-            val capture = ImageCapture.Builder()
+            val cb = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
@@ -496,7 +551,8 @@ class MainActivity : ComponentActivity() {
                         )
                         .build()
                 )
-                .build()
+            applyInterop(Camera2Interop.Extender(cb), null, focus)
+            val capture = cb.build()
             capture.flashMode = if (flashOn) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
             imageCapture = capture
 

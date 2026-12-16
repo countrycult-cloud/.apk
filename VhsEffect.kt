@@ -37,7 +37,9 @@ class VhsParams(
     val drop: Float = 1f,     // white dropout dashes
     val band: Boolean = true, // noisy band at the bottom
     val stripe: Boolean = true, // purple stripe on the left edge
-    val osd: Boolean = true   // camcorder on-screen display
+    val osd: Boolean = true,  // camcorder on-screen display
+    val hl: Float = 0f,       // highlight protection 0..1
+    val sharp: Float = 0f     // pulls soft / out of focus detail back, like camcorder edge enhancement
 )
 
 /** Small fast random generator, much cheaper than java.util.Random.nextGaussian. */
@@ -95,7 +97,9 @@ object VhsCore {
         }
         // camcorder auto exposure
         val mean = (sum / n).toFloat()
-        val gain = (0.36f / max(mean, 0.001f)).coerceIn(0.85f, 1.3f)
+        val flick = 1f + rng.nextGauss() * 0.012f * p.noise
+        val gain = (0.36f / max(mean, 0.001f)).coerceIn(0.85f, 1.3f - 0.3f * p.hl) * flick
+        val knee = 0.6f - 0.3f * p.hl
 
         // colour grade: purple-blue shadows, toxic greens, saturation, crushed blacks
         val gr = p.grade
@@ -107,9 +111,9 @@ object VhsCore {
         val curveMix = 0.5f * min(gr, 1.5f)
         val blackLift = 0.05f * min(gr, 1.5f)
         for (k in 0 until n) {
-            var rr = shoulder(r[k] * gain)
-            var gg = shoulder(g[k] * gain)
-            var bb = shoulder(b[k] * gain)
+            var rr = shoulder(r[k] * gain, knee)
+            var gg = shoulder(g[k] * gain, knee)
+            var bb = shoulder(b[k] * gain, knee)
             val lum = 0.299f * rr + 0.587f * gg + 0.114f * bb
             val d = 1f - lum
             val sh = d * d
@@ -123,6 +127,20 @@ object VhsCore {
             r[k] = curve(rr, curveMix, blackLift)
             g[k] = curve(gg, curveMix, blackLift)
             b[k] = curve(bb, curveMix, blackLift)
+        }
+
+        // electronic detail enhancement: lifts soft detail so the shot reads as deep focus
+        if (p.sharp > 0f) {
+            val ys = FloatArray(n)
+            for (k in 0 until n) ys[k] = 0.299f * r[k] + 0.587f * g[k] + 0.114f * b[k]
+            val yl = blurV(blurH(ys, w, h, 2.2f * u, par), w, h, 2.2f * u, par)
+            val amt = 1.1f * p.sharp
+            for (k in 0 until n) {
+                val d = (ys[k] - yl[k]) * amt
+                r[k] = (r[k] + d).coerceIn(0f, 1f)
+                g[k] = (g[k] + d).coerceIn(0f, 1f)
+                b[k] = (b[k] + d).coerceIn(0f, 1f)
+            }
         }
 
         // camcorder on-screen display, burned in before the "tape"
@@ -190,6 +208,7 @@ object VhsCore {
         val ringing = p.ring > 0f
         val soft = if (ringing) blurV(blurH(yb, w, h, 2.2f * u, par), w, h, 0.4f * u, par) else yb
         val lumaNoise = if (p.noise > 0f) noiseH(rng, w, h, 1.1f * u, par) else null
+        val coarseNoise = if (p.noise > 0f) noiseH(rng, w, h, 5f * u, par) else null
         val gd = max(1, (9f * u).roundToInt())
         val ringK = 1.5f * p.ring
         val ghostK = 0.07f * p.ring
@@ -207,6 +226,7 @@ object VhsCore {
                 if (lumaNoise != null) {
                     val c = if (v < 0f) 0f else if (v > 1f) 1f else v
                     v += lumaNoise[k] * noiseK * (1.2f - 0.6f * c)
+                    if (coarseNoise != null) v += coarseNoise[k] * 0.010f * p.noise
                 }
                 y2[k] = v
             }
@@ -233,10 +253,26 @@ object VhsCore {
             b[k] = max(0f, y2[k] - 1.106f * i2[k] + 1.703f * q2[k])
         }
 
+        // lens vignette
+        if (p.grade > 0f) {
+            val vk = 0.18f * min(p.grade, 1.5f)
+            for (y in 0 until h) {
+                val dy = (y / (h - 1f) - 0.5f) * 2f
+                for (x in 0 until w) {
+                    val dx = (x / (w - 1f) - 0.5f) * 2f
+                    val f = 1f - vk * (dx * dx + dy * dy) * 0.5f
+                    val k = y * w + x
+                    r[k] *= f
+                    g[k] *= f
+                    b[k] *= f
+                }
+            }
+        }
+
         // interlace: the odd field is offset and a bit darker
         if (p.scan > 0f) {
-            val wgt = min(1f, 0.8f * p.scan)
-            val dark = 1f - 0.07f * p.scan
+            val wgt = min(0.45f, 0.3f * p.scan)
+            val dark = 1f - 0.09f * p.scan
             val bright = 1f + 0.02f * p.scan
             for (y in 0 until h) {
                 val base = y * w
@@ -333,8 +369,8 @@ object VhsCore {
 
     // ---------- helpers ----------
 
-    private fun shoulder(x: Float): Float {
-        val v = if (x > 0.6f) 0.6f + 0.4f * tanh((x - 0.6f) / 0.4f) else x
+    private fun shoulder(x: Float, knee: Float): Float {
+        val v = if (x > knee) knee + (1f - knee) * tanh((x - knee) / (1f - knee)) else x
         return if (v < 0f) 0f else if (v > 1f) 1f else v
     }
 
