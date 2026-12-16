@@ -80,10 +80,11 @@ object VhsCore {
     fun process(src: IntArray, w: Int, h: Int, p: VhsParams, rng: FastRng, osd: IntArray?, par: Boolean): IntArray {
         val n = w * h
         val u = w / 480f
+        val pool = obtainPool(n, par)
 
-        var r = FloatArray(n)
-        var g = FloatArray(n)
-        var b = FloatArray(n)
+        var r = pool.get()
+        var g = pool.get()
+        var b = pool.get()
         var sum = 0.0
         for (k in 0 until n) {
             val c = src[k]
@@ -131,9 +132,9 @@ object VhsCore {
 
         // electronic detail enhancement: lifts soft detail so the shot reads as deep focus
         if (p.sharp > 0f) {
-            val ys = FloatArray(n)
+            val ys = pool.get()
             for (k in 0 until n) ys[k] = 0.299f * r[k] + 0.587f * g[k] + 0.114f * b[k]
-            val yl = blurV(blurH(ys, w, h, 2.2f * u, par), w, h, 2.2f * u, par)
+            val yl = blur2(ys, w, h, 2.2f * u, 2.2f * u, par, pool)
             val amt = 1.1f * p.sharp
             for (k in 0 until n) {
                 val d = (ys[k] - yl[k]) * amt
@@ -187,15 +188,21 @@ object VhsCore {
             shifted = true
         }
         if (shifted) {
-            r = shiftRows(r, w, h, shifts, par)
-            g = shiftRows(g, w, h, shifts, par)
-            b = shiftRows(b, w, h, shifts, par)
+            val r0 = r
+            val g0 = g
+            val b0 = b
+            r = shiftRows(r0, w, h, shifts, par, pool)
+            g = shiftRows(g0, w, h, shifts, par, pool)
+            b = shiftRows(b0, w, h, shifts, par, pool)
+            pool.release(r0)
+            pool.release(g0)
+            pool.release(b0)
         }
 
         // analog bandwidth: luma and heavily smeared, delayed chroma
-        val yy = FloatArray(n)
-        val ii = FloatArray(n)
-        val qq = FloatArray(n)
+        val yy = pool.get()
+        val ii = pool.get()
+        val qq = pool.get()
         for (k in 0 until n) {
             val rr = r[k]
             val gg = g[k]
@@ -204,16 +211,17 @@ object VhsCore {
             ii[k] = 0.596f * rr - 0.274f * gg - 0.322f * bb
             qq[k] = 0.211f * rr - 0.523f * gg + 0.312f * bb
         }
-        val yb = blurV(blurH(yy, w, h, 1.35f * u * p.luma, par), w, h, 0.45f * u * p.luma, par)
+        val yb = blur2(yy, w, h, 1.35f * u * p.luma, 0.45f * u * p.luma, par, pool)
+        if (yb !== yy) pool.release(yy)
         val ringing = p.ring > 0f
-        val soft = if (ringing) blurV(blurH(yb, w, h, 2.2f * u, par), w, h, 0.4f * u, par) else yb
-        val lumaNoise = if (p.noise > 0f) noiseH(rng, w, h, 1.1f * u, par) else null
-        val coarseNoise = if (p.noise > 0f) noiseH(rng, w, h, 5f * u, par) else null
+        val soft = if (ringing) blur2(yb, w, h, 2.2f * u, 0.4f * u, par, pool) else yb
+        val lumaNoise = if (p.noise > 0f) noiseFor(0, 1.1f * u, rng, w, h, par, pool) else null
+        val coarseNoise = if (p.noise > 0f) noiseFor(1, 5f * u, rng, w, h, par, pool) else null
         val gd = max(1, (9f * u).roundToInt())
         val ringK = 1.5f * p.ring
         val ghostK = 0.07f * p.ring
         val noiseK = 0.024f * p.noise
-        val y2 = FloatArray(n)
+        val y2 = pool.get()
         for (y in 0 until h) {
             val base = y * w
             for (x in 0 until w) {
@@ -231,16 +239,16 @@ object VhsCore {
                 y2[k] = v
             }
         }
-        val i2 = shiftCols(blurV(blurH(ii, w, h, 5f * u * p.chroma, par), w, h, 1.6f * u * p.chroma, par), w, h, (4f * u * p.chroma).roundToInt())
-        val q2 = shiftCols(blurV(blurH(qq, w, h, 6f * u * p.chroma, par), w, h, 1.6f * u * p.chroma, par), w, h, (6f * u * p.chroma).roundToInt())
+        val i2 = shiftCols(blur2(ii, w, h, 5f * u * p.chroma, 1.6f * u * p.chroma, par, pool), w, h, (4f * u * p.chroma).roundToInt(), pool)
+        val q2 = shiftCols(blur2(qq, w, h, 6f * u * p.chroma, 1.6f * u * p.chroma, par, pool), w, h, (6f * u * p.chroma).roundToInt(), pool)
         val chromaGain = 1f + 0.15f * p.chroma
         for (k in 0 until n) {
             i2[k] *= chromaGain
             q2[k] *= chromaGain
         }
         if (p.noise > 0f) {
-            val cnI = noiseH(rng, w, h, 4f * u, par)
-            val cnQ = noiseH(rng, w, h, 4f * u, par)
+            val cnI = noiseFor(2, 4f * u, rng, w, h, par, pool)
+            val cnQ = noiseFor(3, 4f * u, rng, w, h, par, pool)
             val ck = 0.02f * p.noise
             for (k in 0 until n) {
                 i2[k] += cnI[k] * ck
@@ -316,16 +324,47 @@ object VhsCore {
             }
         }
 
-        // head-switching noise band at the bottom
+        // head-switching band at the bottom: smeared, drained picture, a black line and a grey streak
         if (p.band) {
-            val bandRows = max(2, hs - 4)
-            for (y in max(0, h - bandRows) until h) {
+            val bh = max(3, (0.03f * h).roundToInt())
+            val half = max(2, (12f * u).roundToInt())
+            val tmp = FloatArray(w + 1)
+            for (y in h - bh until h) {
+                val t = (y - (h - bh)) / (bh - 1f)
+                val base = y * w
+                val smear = 0.55f + 0.4f * t
+                val dimK = 0.85f - 0.4f * t
+                for (ch in 0..2) {
+                    val arr = if (ch == 0) r else if (ch == 1) g else b
+                    tmp[0] = 0f
+                    for (x in 0 until w) tmp[x + 1] = tmp[x] + arr[base + x]
+                    for (x in 0 until w) {
+                        val x0 = max(0, x - half)
+                        val x1 = min(w, x + half + 1)
+                        val avg = (tmp[x1] - tmp[x0]) / (x1 - x0)
+                        arr[base + x] = arr[base + x] * (1f - smear) + avg * smear
+                    }
+                }
                 for (x in 0 until w) {
-                    val k = y * w + x
-                    val v = (rng.nextFloat() + rng.nextFloat()) * 0.5f
-                    r[k] = r[k] * 0.4f + v * 0.6f
-                    g[k] = g[k] * 0.4f + v * 0.6f
-                    b[k] = b[k] * 0.4f + v * 0.6f
+                    val k = base + x
+                    val gray = 0.299f * r[k] + 0.587f * g[k] + 0.114f * b[k]
+                    val nz = (rng.nextFloat() - 0.5f) * 0.06f
+                    r[k] = (r[k] * 0.35f + gray * 0.65f) * dimK + nz
+                    g[k] = (g[k] * 0.35f + gray * 0.65f) * dimK + nz
+                    b[k] = (b[k] * 0.35f + gray * 0.65f) * dimK + nz
+                }
+            }
+            if (h > 4) {
+                val notchW = w / 10 + rng.nextInt(max(1, w / 6))
+                val notchX = rng.nextInt(max(1, w - notchW))
+                for (x in 0 until w) {
+                    val inNotch = x >= notchX && x < notchX + notchW
+                    val v2 = if (inNotch) 0f else 0.04f + rng.nextFloat() * 0.03f
+                    val v1 = if (inNotch) 0.01f else 0.2f + rng.nextFloat() * 0.08f
+                    val k2 = (h - 2) * w + x
+                    val k1 = (h - 1) * w + x
+                    r[k2] = v2; g[k2] = v2; b[k2] = v2
+                    r[k1] = v1; g[k1] = v1; b[k1] = v1
                 }
             }
         }
@@ -348,11 +387,11 @@ object VhsCore {
                 r[k0] *= 0.3f
                 g[k0] *= 0.3f
                 b[k0] *= 0.3f
-                for (x in max(0, w - 3) until w) {
+                for (x in max(0, w - max(2, (0.012f * w).roundToInt())) until w) {
                     val k = y * w + x
-                    r[k] *= 0.75f
-                    g[k] *= 0.75f
-                    b[k] *= 0.75f
+                    r[k] *= 0.06f
+                    g[k] *= 0.06f
+                    b[k] *= 0.06f
                 }
             }
         }
@@ -369,8 +408,15 @@ object VhsCore {
 
     // ---------- helpers ----------
 
+    private fun fastTanh(x: Float): Float {
+        if (x >= 3f) return 1f
+        if (x <= -3f) return -1f
+        val x2 = x * x
+        return x * (27f + x2) / (27f + 9f * x2)
+    }
+
     private fun shoulder(x: Float, knee: Float): Float {
-        val v = if (x > knee) knee + (1f - knee) * tanh((x - knee) / (1f - knee)) else x
+        val v = if (x > knee) knee + (1f - knee) * fastTanh((x - knee) / (1f - knee)) else x
         return if (v < 0f) 0f else if (v > 1f) 1f else v
     }
 
@@ -380,6 +426,71 @@ object VhsCore {
         val s = x + (smooth - x) * mix
         val v = (s - lift) / (1f - lift)
         return if (v < 0f) 0f else if (v > 1f) 1f else v
+    }
+
+    /** Per-frame scratch arrays, so the preview does not churn memory. */
+    class Pool(val n: Int) {
+        private val arrs = ArrayList<FloatArray>()
+        private val free = ArrayList<FloatArray>()
+        private var idx = 0
+        fun reset() {
+            free.clear()
+            idx = 0
+        }
+        fun get(): FloatArray {
+            if (free.isNotEmpty()) return free.removeAt(free.size - 1)
+            if (idx == arrs.size) arrs.add(FloatArray(n))
+            return arrs[idx++]
+        }
+        fun release(a: FloatArray) {
+            free.add(a)
+        }
+    }
+
+    private val poolHolder = ThreadLocal<Pool?>()
+
+    private fun obtainPool(n: Int, par: Boolean): Pool {
+        if (par) return Pool(n)
+        var q = poolHolder.get()
+        if (q == null || q.n != n) {
+            q = Pool(n)
+            poolHolder.set(q)
+        }
+        q.reset()
+        return q
+    }
+
+    private val noiseCache = HashMap<String, Array<FloatArray>>()
+
+    private fun cachedNoise(kind: Int, sigma: Float, w: Int, h: Int): Array<FloatArray> {
+        synchronized(noiseCache) {
+            if (noiseCache.size > 40) noiseCache.clear()
+            val key = "$kind:$w:$h"
+            var f = noiseCache[key]
+            if (f == null) {
+                val tmp = Pool(w * h)
+                val rr = FastRng(12345L + kind * 977L)
+                f = Array(3) {
+                    tmp.reset()
+                    noiseH(rr, w, h, sigma, false, tmp).copyOf()
+                }
+                noiseCache[key] = f
+            }
+            return f
+        }
+    }
+
+    /** Smeared noise. Previews reuse a few pre-made fields at random offsets, photos get fresh noise. */
+    private fun noiseFor(kind: Int, sigma: Float, rng: FastRng, w: Int, h: Int, par: Boolean, pool: Pool): FloatArray {
+        if (par) return noiseH(rng, w, h, sigma, par, pool)
+        val fields = cachedNoise(kind, sigma, w, h)
+        val n = w * h
+        val out = pool.get()
+        val f = fields[rng.nextInt(fields.size)]
+        val sh = rng.nextInt(n)
+        System.arraycopy(f, sh, out, 0, n - sh)
+        System.arraycopy(f, 0, out, n - sh, sh)
+        return out
     }
 
     private fun kernel(sigma: Float): FloatArray? {
@@ -396,10 +507,58 @@ object VhsCore {
         return k
     }
 
-    private fun blurH(a: FloatArray, w: Int, h: Int, sigma: Float, par: Boolean): FloatArray {
-        val k = kernel(min(sigma, w / 4f)) ?: return a
+    private const val BOX_FROM = 1.8f
+
+    private fun boxRadius(sg: Float): Int = max(1, ((sqrt(4f * sg * sg + 1f) - 1f) / 2f).roundToInt())
+
+    private fun boxRow(src: FloatArray, dst: FloatArray, base: Int, w: Int, r: Int) {
+        val inv = 1f / (2 * r + 1)
+        var acc = src[base] * (r + 1)
+        for (i in 1..r) acc += src[base + (if (i < w) i else w - 1)]
+        for (x in 0 until w) {
+            dst[base + x] = acc * inv
+            val a = x + r + 1
+            val s = x - r
+            acc += src[base + (if (a < w) a else w - 1)] - src[base + (if (s > 0) s else 0)]
+        }
+    }
+
+    private fun boxCols(src: FloatArray, dst: FloatArray, w: Int, h: Int, r: Int) {
+        val inv = 1f / (2 * r + 1)
+        val acc = FloatArray(w)
+        for (x in 0 until w) acc[x] = src[x] * (r + 1)
+        for (i in 1..r) {
+            val row = (if (i < h) i else h - 1) * w
+            for (x in 0 until w) acc[x] += src[row + x]
+        }
+        for (y in 0 until h) {
+            val o = y * w
+            for (x in 0 until w) dst[o + x] = acc[x] * inv
+            val add = (if (y + r + 1 < h) y + r + 1 else h - 1) * w
+            val sub = (if (y - r > 0) y - r else 0) * w
+            for (x in 0 until w) acc[x] += src[add + x] - src[sub + x]
+        }
+    }
+
+    private fun blurH(a: FloatArray, w: Int, h: Int, sigma: Float, par: Boolean, pool: Pool): FloatArray {
+        val sg = min(sigma, w / 4f)
+        if (sg < 0.3f) return a
+        if (sg > BOX_FROM) {
+            val r = boxRadius(sg)
+            val t1 = pool.get()
+            val t2 = pool.get()
+            forRows(h, par) { y ->
+                val base = y * w
+                boxRow(a, t1, base, w, r)
+                boxRow(t1, t2, base, w, r)
+                boxRow(t2, t1, base, w, r)
+            }
+            pool.release(t2)
+            return t1
+        }
+        val k = kernel(sg) ?: return a
         val rad = k.size / 2
-        val out = FloatArray(a.size)
+        val out = pool.get()
         forRows(h, par) { y ->
             val base = y * w
             for (x in 0 until w) {
@@ -419,10 +578,22 @@ object VhsCore {
         return out
     }
 
-    private fun blurV(a: FloatArray, w: Int, h: Int, sigma: Float, par: Boolean): FloatArray {
-        val k = kernel(min(sigma, h / 4f)) ?: return a
+    private fun blurV(a: FloatArray, w: Int, h: Int, sigma: Float, par: Boolean, pool: Pool): FloatArray {
+        val sg = min(sigma, h / 4f)
+        if (sg < 0.3f) return a
+        if (sg > BOX_FROM) {
+            val r = boxRadius(sg)
+            val t1 = pool.get()
+            val t2 = pool.get()
+            boxCols(a, t1, w, h, r)
+            boxCols(t1, t2, w, h, r)
+            boxCols(t2, t1, w, h, r)
+            pool.release(t2)
+            return t1
+        }
+        val k = kernel(sg) ?: return a
         val rad = k.size / 2
-        val out = FloatArray(a.size)
+        val out = pool.get()
         forRows(h, par) { y ->
             for (x in 0 until w) {
                 var acc = 0f
@@ -435,6 +606,13 @@ object VhsCore {
             }
         }
         return out
+    }
+
+    private fun blur2(a: FloatArray, w: Int, h: Int, sH: Float, sV: Float, par: Boolean, pool: Pool): FloatArray {
+        val t = blurH(a, w, h, sH, par, pool)
+        val o = blurV(t, w, h, sV, par, pool)
+        if (t !== a && t !== o) pool.release(t)
+        return o
     }
 
     private fun gauss1d(a: FloatArray, sigma: Float): FloatArray {
@@ -454,20 +632,21 @@ object VhsCore {
     }
 
     /** Horizontally smeared noise, normalised to unit standard deviation. */
-    private fun noiseH(rng: FastRng, w: Int, h: Int, sigma: Float, par: Boolean): FloatArray {
-        val raw = FloatArray(w * h) { rng.nextGauss() }
+    private fun noiseH(rng: FastRng, w: Int, h: Int, sigma: Float, par: Boolean, pool: Pool): FloatArray {
+        val raw = pool.get()
+        for (i in 0 until w * h) raw[i] = rng.nextGauss()
         val sg = min(sigma, w / 4f)
         val k = kernel(sg) ?: return raw
         var s2 = 0f
         for (v in k) s2 += v * v
         val f = 1f / sqrt(s2)
-        val sm = blurH(raw, w, h, sg, par)
-        for (i in sm.indices) sm[i] *= f
+        val sm = blurH(raw, w, h, sg, par, pool)
+        for (i in 0 until w * h) sm[i] *= f
         return sm
     }
 
-    private fun shiftRows(a: FloatArray, w: Int, h: Int, s: FloatArray, par: Boolean): FloatArray {
-        val out = FloatArray(a.size)
+    private fun shiftRows(a: FloatArray, w: Int, h: Int, s: FloatArray, par: Boolean, pool: Pool): FloatArray {
+        val out = pool.get()
         forRows(h, par) { y ->
             val base = y * w
             val sh = s[y]
@@ -483,9 +662,9 @@ object VhsCore {
         return out
     }
 
-    private fun shiftCols(a: FloatArray, w: Int, h: Int, d: Int): FloatArray {
+    private fun shiftCols(a: FloatArray, w: Int, h: Int, d: Int, pool: Pool): FloatArray {
         if (d == 0) return a
-        val out = FloatArray(a.size)
+        val out = pool.get()
         for (y in 0 until h) {
             val base = y * w
             for (x in 0 until w) {
@@ -502,8 +681,12 @@ object VhsCore {
 /** Bitmap handling and the on-screen display, on top of the pure core. */
 object VhsEffect {
 
-    /** Rotates by [rotation] degrees, optionally mirrors, and scales so the result is [targetW] pixels wide. */
-    fun fit(src: Bitmap, rotation: Int, targetW: Int, mirror: Boolean): Bitmap {
+    /**
+     * Rotates by [rotation] degrees, optionally mirrors, centre-crops to [ratio] (width / height of a
+     * landscape frame, turned upside down automatically for a portrait frame) and scales so the result
+     * is [targetW] pixels wide.
+     */
+    fun fit(src: Bitmap, rotation: Int, targetW: Int, mirror: Boolean, ratio: Float): Bitmap {
         var s = src
         val rotated = rotation % 180 != 0
         while ((if (rotated) s.height else s.width) >= targetW * 2) {
@@ -511,25 +694,30 @@ object VhsEffect {
         }
         val rw = if (rotated) s.height else s.width
         val rh = if (rotated) s.width else s.height
-        val scale = targetW.toFloat() / rw
-        val outH = (rh * scale).roundToInt().coerceAtLeast(1)
+        val a = if (rw >= rh) ratio else 1f / ratio
+        var cropW = rw.toFloat()
+        var cropH = rh.toFloat()
+        if (cropW / cropH > a) cropW = cropH * a else cropH = cropW / a
+        val scale = targetW / cropW
+        val outH = (cropH * scale).roundToInt().coerceAtLeast(1)
         val m = Matrix()
         m.postRotate(rotation.toFloat(), s.width / 2f, s.height / 2f)
         m.postTranslate((rw - s.width) / 2f, (rh - s.height) / 2f)
         if (mirror) m.postScale(-1f, 1f, rw / 2f, rh / 2f)
+        m.postTranslate(-(rw - cropW) / 2f, -(rh - cropH) / 2f)
         m.postScale(scale, scale)
         val out = Bitmap.createBitmap(targetW, outH, Bitmap.Config.ARGB_8888)
         Canvas(out).drawBitmap(s, m, Paint(Paint.FILTER_BITMAP_FLAG))
         return out
     }
 
-    /** Applies the effect. [jpegAmount] 0..100 adds blocky compression artifacts. */
-    fun apply(src: Bitmap, p: VhsParams, elapsedSec: Int, par: Boolean, jpegAmount: Int): Bitmap {
+    /** Applies the effect. [jpegAmount] 0..100 adds blocky compression artifacts. [rec] shows the REC dot. */
+    fun apply(src: Bitmap, p: VhsParams, elapsedSec: Int, par: Boolean, jpegAmount: Int, rec: Boolean): Bitmap {
         val w = src.width
         val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
-        val osd = if (p.osd) osdLayer(w, h, elapsedSec) else null
+        val osd = if (p.osd) osdLayer(w, h, elapsedSec, rec) else null
         val out = VhsCore.process(px, w, h, p, FastRng(System.nanoTime()), osd, par)
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         bmp.setPixels(out, 0, w, 0, 0, w, h)
@@ -546,16 +734,33 @@ object VhsEffect {
         return dec
     }
 
-    private fun osdLayer(w: Int, h: Int, elapsed: Int): IntArray {
+    private var osdKey = ""
+    private var osdCache: IntArray? = null
+
+    private fun osdLayer(w: Int, h: Int, elapsed: Int, rec: Boolean): IntArray {
+        val key = "$w:$h:$elapsed:$rec"
+        synchronized(this) {
+            val c = osdCache
+            if (c != null && key == osdKey) return c
+        }
+        val px = osdRender(w, h, elapsed, rec)
+        synchronized(this) {
+            osdKey = key
+            osdCache = px
+        }
+        return px
+    }
+
+    private fun osdRender(w: Int, h: Int, elapsed: Int, rec: Boolean): IntArray {
         val layer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        drawOsd(Canvas(layer), w, w / 480f, elapsed)
+        drawOsd(Canvas(layer), w, w / 480f, elapsed, rec)
         val px = IntArray(w * h)
         layer.getPixels(px, 0, w, 0, 0, w, h)
         layer.recycle()
         return px
     }
 
-    private fun drawOsd(c: Canvas, w: Int, u: Float, elapsed: Int) {
+    private fun drawOsd(c: Canvas, w: Int, u: Float, elapsed: Int, rec: Boolean) {
         val white = Color.rgb(245, 245, 245)
         val dark = Color.rgb(20, 20, 20)
         val green = Color.rgb(60, 235, 70)
@@ -616,18 +821,28 @@ object VhsEffect {
         val rx = w - 28f * u
         outlined("LP", rx - 140f * u, y0 - 4f * u, white, Paint.Align.LEFT)
         val tx = rx - 56f * u
-        val tri = Path()
-        tri.moveTo(tx, y0)
-        tri.lineTo(tx, y0 + 28f * u)
-        tri.lineTo(tx + 24f * u, y0 + 14f * u)
-        tri.close()
-        p.style = Paint.Style.FILL
-        p.color = white
-        c.drawPath(tri, p)
-        p.style = Paint.Style.STROKE
-        p.strokeWidth = 2f * u
-        p.color = Color.BLACK
-        c.drawPath(tri, p)
+        if (rec) {
+            p.style = Paint.Style.FILL
+            p.color = Color.rgb(235, 35, 35)
+            c.drawCircle(tx + 12f * u, y0 + 14f * u, 13f * u, p)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 2f * u
+            p.color = Color.BLACK
+            c.drawCircle(tx + 12f * u, y0 + 14f * u, 13f * u, p)
+        } else {
+            val tri = Path()
+            tri.moveTo(tx, y0)
+            tri.lineTo(tx, y0 + 28f * u)
+            tri.lineTo(tx + 24f * u, y0 + 14f * u)
+            tri.close()
+            p.style = Paint.Style.FILL
+            p.color = white
+            c.drawPath(tri, p)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = 2f * u
+            p.color = Color.BLACK
+            c.drawPath(tri, p)
+        }
 
         val minutes = (elapsed / 60) % 60
         val seconds = elapsed % 60
