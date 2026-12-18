@@ -101,12 +101,14 @@ object Cfg {
     const val AUTO_RES = "autoRes"
     const val AUDIO = "audio"
     const val MODE = "mode"
+    const val LOOK = "look"
+    const val STAMP = "stamp"
 
     val DEFAULTS: Map<String, Int> = mapOf(
         PHOTO_Q to 40, JPEG to 0, PREV_RES to 44, FPS to 30, SHOW_FPS to 0,
         GRADE to 100, CHROMA to 100, LUMA to 100, RING to 100, NOISE to 100, SCAN to 100,
         WOBBLE to 100, BURST to 100, DROP to 100, BAND to 1, STRIPE to 1, OSD to 1, HL to 40, SHARP to 50, FOCUS to 0,
-        RATIO to 0, AUTO_RES to 1, AUDIO to 1, MODE to 0
+        RATIO to 0, AUTO_RES to 1, AUDIO to 1, MODE to 0, LOOK to 0, STAMP to 0
     )
 
     /** Settings that belong to a "look" preset. Photo size, preview size and FPS are never touched by presets. */
@@ -135,6 +137,8 @@ object Cfg {
     fun photoWidth(q: Int): Int = (240.0 * (1600.0 / 240.0).pow(q / 100.0)).roundToInt()
 
     val RATIO_NAMES = listOf("4:3", "16:9", "3:2", "1:1")
+    val LOOK_NAMES = listOf("VHS", "Камкордер")
+    val STAMP_NAMES = listOf("Дата", "Время", "Без штампа")
 
     /** Width / height of a landscape frame. */
     fun ratio(i: Int): Float = when (i) {
@@ -158,6 +162,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var flashBtn: TextView
     private lateinit var flipBtn: TextView
     private lateinit var modeBtn: TextView
+    private lateinit var lookBtn: TextView
     private lateinit var settingsBtn: TextView
     private lateinit var settingsPanel: FrameLayout
     private lateinit var settingsBody: LinearLayout
@@ -178,6 +183,9 @@ class MainActivity : ComponentActivity() {
     @Volatile private var useBack = true
     @Volatile private var flashOn = false
     @Volatile private var avgMs = 30f
+    @Volatile private var camLook = false
+    @Volatile private var camStamp = 0
+    private var camWarmStarted = false
 
     // frame pipeline state
     private val inflight = AtomicInteger(0)
@@ -301,6 +309,25 @@ class MainActivity : ComponentActivity() {
         }
         root.addView(modeBtn, modeLp)
 
+        lookBtn = pill("Вид: VHS")
+        lookBtn.setOnClickListener {
+            if (recording) return@setOnClickListener
+            put(Cfg.LOOK, if (get(Cfg.LOOK) == 1) 0 else 1)
+            refresh()
+        }
+        val lookLp = if (landscape) {
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.BOTTOM).also {
+                it.rightMargin = dp(12)
+                it.bottomMargin = dp(72)
+            }
+        } else {
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).also {
+                it.rightMargin = dp(16)
+                it.bottomMargin = dp(62)
+            }
+        }
+        root.addView(lookBtn, lookLp)
+
         // settings panel
         settingsPanel = FrameLayout(this)
         settingsPanel.setBackgroundColor(Color.argb(246, 12, 12, 20))
@@ -370,6 +397,19 @@ class MainActivity : ComponentActivity() {
         jpegAmt = get(Cfg.JPEG)
         ratio = Cfg.ratio(get(Cfg.RATIO))
         fpsLabel.visibility = if (get(Cfg.SHOW_FPS) == 1) View.VISIBLE else View.GONE
+        camLook = get(Cfg.LOOK) == 1
+        camStamp = get(Cfg.STAMP)
+        lookBtn.text = if (camLook) "Вид: Камкордер" else "Вид: VHS"
+        if (camLook && !camWarmStarted) {
+            camWarmStarted = true
+            workers.execute {
+                try {
+                    CamcorderFx.warmUp()
+                } catch (e: Throwable) {
+                    Log.e(TAG, "camcorder warm-up failed", e)
+                }
+            }
+        }
     }
 
     private fun applyPreset(overrides: Map<String, Int>) {
@@ -439,6 +479,12 @@ class MainActivity : ComponentActivity() {
             "Мягкий" to { applyPreset(Cfg.SOFT) },
             "Жёсткий" to { applyPreset(Cfg.HARD) }
         )
+
+        header("Вид камеры")
+        hint("«VHS» — прежний эффект. «Камкордер» — оцифрованная домашняя кассета: кадр 720×576 (5:4, всегда горизонтальный), своё зерно, цвет и штамп даты. В этом виде размер превью, качество фото, блочные артефакты, соотношение сторон и ползунки картинки не работают, всё зафиксировано. Работают вспышка, фокус, звук и выбор штампа.")
+        choiceRow(Cfg.LOOK, Cfg.LOOK_NAMES)
+        hint("Штамп в виде «Камкордер»")
+        choiceRow(Cfg.STAMP, Cfg.STAMP_NAMES)
 
         header("Кадр")
         hint("Соотношение сторон. Кадр всегда поворачивается вместе с телефоном: 4:3 в горизонтали, 3:4 в вертикали.")
@@ -695,7 +741,7 @@ class MainActivity : ComponentActivity() {
     private fun analyze(image: ImageProxy) {
         val now = SystemClock.elapsedRealtimeNanos()
         val gap = 1_000_000_000L / max(1, maxFps)
-        if (now - lastSubmitNs < gap || inflight.get() >= 3) {
+        if (now - lastSubmitNs < gap || inflight.get() >= (if (camLook) 1 else 3)) {
             image.close()
             return
         }
@@ -715,6 +761,8 @@ class MainActivity : ComponentActivity() {
         val jp = jpegAmt
         val rt = ratio
         val mirror = !useBack
+        val cam = camLook
+        val camStampMode = camStamp
         val seq = seqCounter.incrementAndGet()
         val isRec = recording
         val sec = if (isRec) ((SystemClock.elapsedRealtime() - recStartMs) / 1000).toInt() else elapsedSec()
@@ -722,8 +770,13 @@ class MainActivity : ComponentActivity() {
         workers.execute {
             try {
                 val t0 = SystemClock.elapsedRealtime()
-                val small = VhsEffect.fit(bmp, rot, w, mirror, rt)
-                val out = VhsEffect.apply(small, p, sec, false, jp, isRec)
+                val out = if (cam) {
+                    // the camcorder look always renders at 720 x 576 and uses every core for one frame at a time
+                    CamcorderFx.apply(CamcorderFx.fit(bmp, rot, mirror), camStampMode, true)
+                } else {
+                    val small = VhsEffect.fit(bmp, rot, w, mirror, rt)
+                    VhsEffect.apply(small, p, sec, false, jp, isRec)
+                }
                 val dt = (SystemClock.elapsedRealtime() - t0).toFloat()
                 avgMs = avgMs * 0.9f + dt * 0.1f
                 if (seq > lastShown) {
@@ -758,7 +811,7 @@ class MainActivity : ComponentActivity() {
         if (fpsTickMs == 0L) fpsTickMs = t
         if (t - fpsTickMs >= 1000) {
             val fps = shownFrames * 1000 / (t - fpsTickMs)
-            fpsLabel.text = "FPS: " + fps.toString() + "  " + previewW + " px"
+            fpsLabel.text = "FPS: " + fps.toString() + "  " + (if (camLook) CamcorderFx.W else previewW) + " px"
             shownFrames = 0
             fpsTickMs = t
             if (get(Cfg.AUTO_RES) == 1) {
@@ -792,6 +845,8 @@ class MainActivity : ComponentActivity() {
         val q = get(Cfg.PHOTO_Q)
         val jp = jpegAmt
         val rt = ratio
+        val cam = camLook
+        val camStampMode = camStamp
         capture.takePicture(photoExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 var bmp: Bitmap? = null
@@ -811,6 +866,14 @@ class MainActivity : ComponentActivity() {
                 }
                 try {
                     toast("Обрабатываю фото...")
+                    if (cam) {
+                        val small = CamcorderFx.fit(bmp, rot, false)
+                        bmp.recycle()
+                        val fx = CamcorderFx.apply(small, camStampMode, true)
+                        saveToGallery(fx, 100)
+                        toast("Сохранено в галерею, альбом VHSCam")
+                        return
+                    }
                     val rw = if (rot % 180 != 0) bmp.height else bmp.width
                     val rh = if (rot % 180 != 0) bmp.width else bmp.height
                     val portrait = rh > rw
@@ -843,7 +906,7 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    private fun saveToGallery(bmp: Bitmap) {
+    private fun saveToGallery(bmp: Bitmap, quality: Int = 92) {
         val name = "VHS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
         val values = ContentValues()
         values.put(MediaStore.Images.Media.DISPLAY_NAME, name)
@@ -853,7 +916,7 @@ class MainActivity : ComponentActivity() {
         val resolver = contentResolver
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("MediaStore insert failed")
-        resolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+        resolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, quality, it) }
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
@@ -880,9 +943,10 @@ class MainActivity : ComponentActivity() {
         val longSide = 960
         val long = longSide
         val short = (((long / ratio).roundToInt()) / 2) * 2
-        val ow = if (isLandscape()) long else short
-        val oh = if (isLandscape()) short else long
-        val rec = Recorder(contentResolver, ow, oh, audio)
+        val cam = camLook
+        val ow = if (cam) CamcorderFx.W else if (isLandscape()) long else short
+        val oh = if (cam) CamcorderFx.H else if (isLandscape()) short else long
+        val rec = Recorder(contentResolver, ow, oh, audio, if (cam) 14_000_000 else 6_000_000)
         recExec.execute {
             val ok = rec.start()
             runOnUiThread {
@@ -1001,7 +1065,8 @@ class Recorder(
     private val resolver: ContentResolver,
     private val outW: Int,
     private val outH: Int,
-    private var useAudio: Boolean
+    private var useAudio: Boolean,
+    private val videoBitRate: Int = 6_000_000
 ) {
     private var uri: Uri? = null
     private var pfd: ParcelFileDescriptor? = null
@@ -1044,7 +1109,7 @@ class Recorder(
 
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH)
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, 6_000_000)
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, videoBitRate)
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             val ve = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
